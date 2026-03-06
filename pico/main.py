@@ -13,9 +13,13 @@ _SERVO_SERVICE_UUID = bluetooth.UUID("12345678-1234-5678-1234-56789abcdef0")
 _CMD_CHAR_UUID      = bluetooth.UUID("12345678-1234-5678-1234-56789abcdef1")
 _CMD_CHAR_FLAGS     = bluetooth.FLAG_WRITE | bluetooth.FLAG_WRITE_NO_RESPONSE
 
+_SETTINGS_CHAR_UUID  = bluetooth.UUID("12345678-1234-5678-1234-56789abcdef2")
+_SETTINGS_CHAR_FLAGS = bluetooth.FLAG_WRITE | bluetooth.FLAG_WRITE_NO_RESPONSE
+
 _SERVICES = (
     (_SERVO_SERVICE_UUID, (
         (_CMD_CHAR_UUID, _CMD_CHAR_FLAGS),
+        (_SETTINGS_CHAR_UUID, _SETTINGS_CHAR_FLAGS),
     )),
 )
 
@@ -36,6 +40,7 @@ def advertising_payload(name=None, services=None):
 
 class Servo:
     def __init__(self, gpio, freq=50, min_us=500, max_us=2500):
+
         self.gpio = gpio
         self.freq = freq
         self.min_us = min_us
@@ -54,13 +59,17 @@ class Servo:
         self.pwm.duty_u16(self._us_to_duty_u16(pulse_us))
 
 class PicoServoBLE:
-    # motion parameters
+# motion parameters
     UPDATE_MS = 20          # 50 Hz update
-    RATE_DPS  = 240.0       # degrees per second
-    DEADBAND  = 1.0         # degrees; ignore tiny jitter
+    MAX_VEL_DPS  = 240.0    # top speed (deg/sec)
+    MAX_ACC_DPS2 = 1200.0   # accel/decel limit (deg/sec^2)  <-- smoothing knob
+    DEADBAND  = 0.5         # smaller now; we’ll settle smoothly
 
     def __init__(self, name="PicoServo"):
+        self.MIN_ANGLE = 10
+        self.MAX_ANGLE = 170
         self.allowed_gpio = set(range(0, 29))
+        self.vel = {}  # gpio -> float (deg/sec)
 
         # per-gpio state
         self.servos = {}          # gpio -> Servo
@@ -70,13 +79,15 @@ class PicoServoBLE:
         # mailbox for latest packet (set by IRQ, consumed by main loop)
         self._rx_pending = False
         self._rx_buf = b""
+        self._rx_settings_pending = False
+        self._rx_settings_buf = b""
 
         # BLE init
         self.ble = bluetooth.BLE()
         self.ble.active(True)
         self.ble.irq(self._irq)
 
-        ((self.cmd_handle,),) = self.ble.gatts_register_services(_SERVICES)
+        ((self.cmd_handle, self.settings_handle),) = self.ble.gatts_register_services(_SERVICES)
         self._payload = advertising_payload(name=name, services=[_SERVO_SERVICE_UUID])
         self._advertise()
 
@@ -90,15 +101,19 @@ class PicoServoBLE:
         if s is None:
             s = Servo(gpio)
             self.servos[gpio] = s
-            # initialize target/actual at neutral
             self.target[gpio] = 90.0
             self.actual[gpio] = 90.0
+            self.vel[gpio]    = 0.0
             s.write_angle(90)
             print("Servo init on GPIO", gpio)
         return s
+    
+    
 
     # ----- BLE IRQ: keep it short -----
     def _irq(self, event, data):
+
+        
         if event == _IRQ_CENTRAL_CONNECT:
             print("Connected")
 
@@ -109,9 +124,11 @@ class PicoServoBLE:
         elif event == _IRQ_GATTS_WRITE:
             conn_handle, value_handle = data
             if value_handle == self.cmd_handle:
-                # copy bytes and mark pending; parse later in main loop
                 self._rx_buf = self.ble.gatts_read(self.cmd_handle)
                 self._rx_pending = True
+            elif value_handle == self.settings_handle:
+                self._rx_settings_buf = self.ble.gatts_read(self.settings_handle)
+                self._rx_settings_pending = True
 
     # ----- packet parsing (normal context) -----
     def process_pending_packet(self):
@@ -132,37 +149,94 @@ class PicoServoBLE:
         for _ in range(n):
             gpio = raw[idx]
             angle = raw[idx + 1]
+
+            gpio = raw[idx]
+            angle = raw[idx + 1]
             idx += 2
 
             if gpio not in self.allowed_gpio:
                 continue
-            if angle > 170:
-                angle = 170
-            if angle < 10:
-                angle = 10
+            if angle > self.MAX_ANGLE: angle = self.MAX_ANGLE
+            if angle < self.MIN_ANGLE: angle = self.MIN_ANGLE
 
             self._get_servo(gpio)         # ensure created
             self.target[gpio] = float(angle)
 
+    def process_pending_settings(self):
+        if not self._rx_settings_pending:
+            return
+        self._rx_settings_pending = False
+        raw = self._rx_settings_buf
+        if not raw:
+            return
+        if len(raw) % 3 != 0:
+            return  # bad packet
+
+        for i in range(0, len(raw), 3):
+            pid = raw[i]
+            val = raw[i+1] | (raw[i+2] << 8)
+
+            # Param IDs (you can add more)
+            if pid == 1:      # MAX_VEL_DPS
+                self.MAX_VEL_DPS = float(val)
+            elif pid == 2:    # MAX_ACC_DPS2
+                self.MAX_ACC_DPS2 = float(val)
+            elif pid == 3:    # DEADBAND * 10  (e.g. send 5 -> 0.5 deg)
+                self.DEADBAND = float(val) / 10.0
+            elif pid == 4:    # MIN_ANGLE clamp
+                self.MIN_ANGLE = int(val)
+            elif pid == 5:    # MAX_ANGLE clamp
+                self.MAX_ANGLE = int(val)
+
     # ----- motion update loop -----
     def update_servos(self, dt_s):
-        max_step = self.RATE_DPS * dt_s
+        max_v = self.MAX_VEL_DPS
+        max_a = self.MAX_ACC_DPS2
 
         for gpio, servo in self.servos.items():
             tgt = self.target.get(gpio, 90.0)
-            cur = self.actual.get(gpio, tgt)
+            pos = self.actual.get(gpio, tgt)
+            vel = self.vel.get(gpio, 0.0)
 
-            delta = tgt - cur
-            if abs(delta) <= self.DEADBAND:
+            err = tgt - pos
+            if abs(err) <= self.DEADBAND and abs(vel) < 1e-3:
+                # close enough and basically stopped
+                self.actual[gpio] = tgt
+                self.vel[gpio] = 0.0
+                servo.write_angle(int(tgt + 0.5))
                 continue
 
-            if delta > 0:
-                cur += min(delta, max_step)
-            else:
-                cur += max(delta, -max_step)
+            # Desired direction (+1 or -1)
+            dir = 1.0 if err > 0 else -1.0
 
-            self.actual[gpio] = cur
-            servo.write_angle(int(cur + 0.5))
+            # How fast can we be going and still stop at the target?
+            # stop_dist = v^2 / (2a)  => v_stop = sqrt(2a * |err|)
+            v_stop = (2.0 * max_a * abs(err)) ** 0.5
+
+            # Pick a desired speed: never exceed max_v, and slow down as we approach target
+            v_des = dir * min(max_v, v_stop)
+
+            # Ramp current velocity toward desired velocity with acceleration limit
+            dv_max = max_a * dt_s
+            dv = v_des - vel
+            if dv > dv_max:
+                vel += dv_max
+            elif dv < -dv_max:
+                vel -= dv_max
+            else:
+                vel = v_des
+
+            # Integrate position
+            pos += vel * dt_s
+
+            # If we crossed the target, clamp exactly onto it and stop
+            if (tgt - pos) * err < 0:
+                pos = tgt
+                vel = 0.0
+
+            self.actual[gpio] = pos
+            self.vel[gpio] = vel
+            servo.write_angle(int(pos + 0.5))
 
 def main():
     dev = PicoServoBLE()
@@ -172,6 +246,7 @@ def main():
 
     while True:
         # 1) handle BLE writes (fast)
+        dev.process_pending_settings()
         dev.process_pending_packet()
 
         # 2) timebase for smooth motion
